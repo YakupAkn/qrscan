@@ -14,6 +14,7 @@ import android.net.Uri
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -169,15 +170,15 @@ fun parseWifiQr(barcode: Barcode?, rawText: String?): WifiQrData? {
         }
     }
 
-    val text = rawText ?: return null
-    if (text.contains("WIFI:", ignoreCase = true) || text.contains("S:", ignoreCase = true)) {
+    val text = rawText?.trim() ?: return null
+    if (text.startsWith("WIFI:", ignoreCase = true)) {
         var ssid = ""
         var password = ""
         var encType = Barcode.WiFi.TYPE_WPA
 
         val ssidMatch = Regex("""S:(.*?)(?:;|$)""", RegexOption.IGNORE_CASE).find(text)
         if (ssidMatch != null) {
-            ssid = ssidMatch.groupValues[1].replace(Regex("""\\([;,:\\])""")) { it.groupValues[1] }
+            ssid = ssidMatch.groupValues[1].replace(Regex("""\\([;,:\\])""")) { it.groupValues[1] }.trim()
         }
 
         val passMatch = Regex("""P:(.*?)(?:;|$)""", RegexOption.IGNORE_CASE).find(text)
@@ -214,74 +215,111 @@ fun connectToWifi(context: Context, wifiData: WifiQrData) {
     val password = wifiData.password
     val encryptionType = wifiData.encryptionType
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        val builder = WifiNetworkSpecifier.Builder()
-            .setSsid(ssid)
-
-        if (password.isNotEmpty()) {
-            when (encryptionType) {
-                Barcode.WiFi.TYPE_WEP -> builder.setWpa2Passphrase(password)
-                Barcode.WiFi.TYPE_WPA -> builder.setWpa2Passphrase(password)
-                Barcode.WiFi.TYPE_OPEN -> { /* open network */ }
-                else -> builder.setWpa2Passphrase(password)
-            }
-        }
-
-        val networkRequest = NetworkRequest.Builder()
-            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .setNetworkSpecifier(builder.build())
-            .build()
-
-        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-
-        val networkCallback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                super.onAvailable(network)
-                (context as? Activity)?.runOnUiThread {
-                    Toast.makeText(context, "\"$ssid\" ağına başarıyla bağlandı", Toast.LENGTH_SHORT).show()
-                }
-            }
-
-            override fun onUnavailable() {
-                super.onUnavailable()
-                (context as? Activity)?.runOnUiThread {
-                    Toast.makeText(context, "Bağlantı istemi iptal edildi veya ağa ulaşılamadı", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
+    // Şifreyi her ihtimale karşı panoya kopyala
+    if (password.isNotEmpty()) {
         try {
-            connectivityManager.requestNetwork(networkRequest, networkCallback)
-            Toast.makeText(context, "\"$ssid\" ağı için bağlantı istemi açıldı", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(context, "Bağlantı başlatılamadı: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-        }
-    } else {
-        @Suppress("DEPRECATION")
-        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        if (wifiManager == null) {
-            Toast.makeText(context, "Wi-Fi servisine erişilemedi", Toast.LENGTH_SHORT).show()
-            return
-        }
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Wi-Fi Password", password))
+        } catch (_: Exception) {}
+    }
 
-        @Suppress("DEPRECATION")
-        if (!wifiManager.isWifiEnabled) {
-            @Suppress("DEPRECATION")
-            wifiManager.isWifiEnabled = true
-        }
-
-        @Suppress("DEPRECATION")
-        val wifiConfig = WifiConfiguration().apply {
-            SSID = "\"$ssid\""
+    // Yöntem 1: Android 11+ (API 30+) Sistem Wi-Fi Ağı Ekleme İletişim Kutusu (ACTION_WIFI_ADD_NETWORKS)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        try {
+            val suggestionBuilder = WifiNetworkSuggestion.Builder().setSsid(ssid)
             if (password.isNotEmpty()) {
-                preSharedKey = "\"$password\""
-            } else {
-                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+                if (password.length in 8..63) {
+                    suggestionBuilder.setWpa2Passphrase(password)
+                } else if (encryptionType == Barcode.WiFi.TYPE_WEP) {
+                    suggestionBuilder.setWpa2Passphrase(password)
+                }
             }
-        }
+            val suggestion = suggestionBuilder.build()
+            val bundle = Bundle().apply {
+                putParcelableArrayList(Settings.EXTRA_WIFI_NETWORK_LIST, arrayListOf(suggestion))
+            }
+            val intent = Intent(Settings.ACTION_WIFI_ADD_NETWORKS).apply {
+                putExtras(bundle)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            Toast.makeText(
+                context,
+                if (password.isNotEmpty()) "\"$ssid\" ağı için katılma penceresi açıldı (Şifre panoya kopyalandı)"
+                else "\"$ssid\" ağı için katılma penceresi açıldı",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        } catch (_: Exception) {}
+    }
 
+    // Yöntem 2: Android 10+ (API 29+) WifiNetworkSpecifier ile Sistem Bağlantı İlemi
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         try {
+            val builder = WifiNetworkSpecifier.Builder().setSsid(ssid)
+
+            if (password.isNotEmpty()) {
+                if (password.length in 8..63) {
+                    builder.setWpa2Passphrase(password)
+                }
+            }
+
+            val networkRequest = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(builder.build())
+                .build()
+
+            val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+            val networkCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    super.onAvailable(network)
+                    (context as? Activity)?.runOnUiThread {
+                        Toast.makeText(context, "\"$ssid\" ağına başarıyla bağlandı", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                override fun onUnavailable() {
+                    super.onUnavailable()
+                    (context as? Activity)?.runOnUiThread {
+                        Toast.makeText(context, "Bağlantı sağlanamadı. Wi-Fi ayarlarından bağlanabilirsiniz.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            connectivityManager.requestNetwork(networkRequest, networkCallback)
+            Toast.makeText(
+                context,
+                if (password.isNotEmpty()) "\"$ssid\" ağına bağlantı istemi başlatıldı (Şifre kopyalandı)"
+                else "\"$ssid\" ağına bağlantı istemi başlatıldı",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        } catch (_: Exception) {}
+    }
+
+    // Yöntem 3: Eski Android Sürümleri (API < 29)
+    @Suppress("DEPRECATION")
+    val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    if (wifiManager != null) {
+        try {
+            @Suppress("DEPRECATION")
+            if (!wifiManager.isWifiEnabled) {
+                @Suppress("DEPRECATION")
+                wifiManager.isWifiEnabled = true
+            }
+
+            @Suppress("DEPRECATION")
+            val wifiConfig = WifiConfiguration().apply {
+                SSID = "\"$ssid\""
+                if (password.isNotEmpty()) {
+                    preSharedKey = "\"$password\""
+                } else {
+                    allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+                }
+            }
+
             @Suppress("DEPRECATION")
             val netId = wifiManager.addNetwork(wifiConfig)
             if (netId != -1) {
@@ -292,15 +330,20 @@ fun connectToWifi(context: Context, wifiData: WifiQrData) {
                 @Suppress("DEPRECATION")
                 wifiManager.reconnect()
                 Toast.makeText(context, "\"$ssid\" ağına bağlanılıyor...", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, "Ağ eklenemedi, Wi-Fi ayarlarını açabilirsiniz", Toast.LENGTH_SHORT).show()
-                context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                })
+                return
             }
-        } catch (e: Exception) {
-            Toast.makeText(context, "Bağlantı hatası: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {}
+    }
+
+    // Yöntem 4: Ayarlara Yönlendirme (En Güvenilir Son Çare)
+    try {
+        Toast.makeText(context, "Wi-Fi ayarları açılıyor. Şifre panoya kopyalandı!", Toast.LENGTH_LONG).show()
+        val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        context.startActivity(intent)
+    } catch (e: Exception) {
+        Toast.makeText(context, "Wi-Fi ayarları açılamadı: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
     }
 }
 

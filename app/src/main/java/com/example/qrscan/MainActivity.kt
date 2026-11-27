@@ -1,11 +1,22 @@
 package com.example.qrscan
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Rect
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
+import android.net.wifi.WifiConfiguration
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Size
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -57,6 +68,9 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -129,6 +143,167 @@ data class DetectedQr(
     val imageHeight: Int
 )
 
+data class WifiQrData(
+    val ssid: String,
+    val password: String,
+    val encryptionType: Int
+) {
+    val encryptionLabel: String
+        get() = when (encryptionType) {
+            Barcode.WiFi.TYPE_OPEN -> "Açık Ağ (Şifresiz)"
+            Barcode.WiFi.TYPE_WEP -> "WEP"
+            Barcode.WiFi.TYPE_WPA -> "WPA / WPA2"
+            else -> if (password.isEmpty()) "Açık Ağ" else "WPA / WPA2"
+        }
+}
+
+fun parseWifiQr(barcode: Barcode?, rawText: String?): WifiQrData? {
+    if (barcode?.valueType == Barcode.TYPE_WIFI) {
+        val wifi = barcode.wifi
+        if (wifi != null && !wifi.ssid.isNullOrBlank()) {
+            return WifiQrData(
+                ssid = wifi.ssid.orEmpty(),
+                password = wifi.password.orEmpty(),
+                encryptionType = wifi.encryptionType
+            )
+        }
+    }
+
+    val text = rawText ?: return null
+    if (text.contains("WIFI:", ignoreCase = true) || text.contains("S:", ignoreCase = true)) {
+        var ssid = ""
+        var password = ""
+        var encType = Barcode.WiFi.TYPE_WPA
+
+        val ssidMatch = Regex("""S:(.*?)(?:;|$)""", RegexOption.IGNORE_CASE).find(text)
+        if (ssidMatch != null) {
+            ssid = ssidMatch.groupValues[1].replace(Regex("""\\([;,:\\])""")) { it.groupValues[1] }
+        }
+
+        val passMatch = Regex("""P:(.*?)(?:;|$)""", RegexOption.IGNORE_CASE).find(text)
+        if (passMatch != null) {
+            password = passMatch.groupValues[1].replace(Regex("""\\([;,:\\])""")) { it.groupValues[1] }
+        }
+
+        val typeMatch = Regex("""T:(.*?)(?:;|$)""", RegexOption.IGNORE_CASE).find(text)
+        if (typeMatch != null) {
+            val typeStr = typeMatch.groupValues[1].uppercase()
+            encType = when {
+                typeStr.contains("WEP") -> Barcode.WiFi.TYPE_WEP
+                typeStr.contains("NOPASS") || typeStr.contains("OPEN") -> Barcode.WiFi.TYPE_OPEN
+                else -> Barcode.WiFi.TYPE_WPA
+            }
+        } else if (password.isEmpty()) {
+            encType = Barcode.WiFi.TYPE_OPEN
+        }
+
+        if (ssid.isNotBlank()) {
+            return WifiQrData(
+                ssid = ssid,
+                password = password,
+                encryptionType = encType
+            )
+        }
+    }
+
+    return null
+}
+
+fun connectToWifi(context: Context, wifiData: WifiQrData) {
+    val ssid = wifiData.ssid
+    val password = wifiData.password
+    val encryptionType = wifiData.encryptionType
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val builder = WifiNetworkSpecifier.Builder()
+            .setSsid(ssid)
+
+        if (password.isNotEmpty()) {
+            when (encryptionType) {
+                Barcode.WiFi.TYPE_WEP -> builder.setWpa2Passphrase(password)
+                Barcode.WiFi.TYPE_WPA -> builder.setWpa2Passphrase(password)
+                Barcode.WiFi.TYPE_OPEN -> { /* open network */ }
+                else -> builder.setWpa2Passphrase(password)
+            }
+        }
+
+        val networkRequest = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(builder.build())
+            .build()
+
+        val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+
+        val networkCallback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                super.onAvailable(network)
+                (context as? Activity)?.runOnUiThread {
+                    Toast.makeText(context, "\"$ssid\" ağına başarıyla bağlandı", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            override fun onUnavailable() {
+                super.onUnavailable()
+                (context as? Activity)?.runOnUiThread {
+                    Toast.makeText(context, "Bağlantı istemi iptal edildi veya ağa ulaşılamadı", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        try {
+            connectivityManager.requestNetwork(networkRequest, networkCallback)
+            Toast.makeText(context, "\"$ssid\" ağı için bağlantı istemi açıldı", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(context, "Bağlantı başlatılamadı: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        }
+    } else {
+        @Suppress("DEPRECATION")
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiManager == null) {
+            Toast.makeText(context, "Wi-Fi servisine erişilemedi", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        @Suppress("DEPRECATION")
+        if (!wifiManager.isWifiEnabled) {
+            @Suppress("DEPRECATION")
+            wifiManager.isWifiEnabled = true
+        }
+
+        @Suppress("DEPRECATION")
+        val wifiConfig = WifiConfiguration().apply {
+            SSID = "\"$ssid\""
+            if (password.isNotEmpty()) {
+                preSharedKey = "\"$password\""
+            } else {
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+            }
+        }
+
+        try {
+            @Suppress("DEPRECATION")
+            val netId = wifiManager.addNetwork(wifiConfig)
+            if (netId != -1) {
+                @Suppress("DEPRECATION")
+                wifiManager.disconnect()
+                @Suppress("DEPRECATION")
+                wifiManager.enableNetwork(netId, true)
+                @Suppress("DEPRECATION")
+                wifiManager.reconnect()
+                Toast.makeText(context, "\"$ssid\" ağına bağlanılıyor...", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Ağ eklenemedi, Wi-Fi ayarlarını açabilirsiniz", Toast.LENGTH_SHORT).show()
+                context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            }
+        } catch (e: Exception) {
+            Toast.makeText(context, "Bağlantı hatası: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+        }
+    }
+}
+
 @Composable
 fun QrScannerApp() {
     val context = LocalContext.current
@@ -191,7 +366,9 @@ fun CameraScannerScreen() {
     var isFlashOn by remember { mutableStateOf(false) }
     var detectedQr by remember { mutableStateOf<DetectedQr?>(null) }
     var scannedTextResult by remember { mutableStateOf<String?>(null) }
+    var scannedWifiData by remember { mutableStateOf<WifiQrData?>(null) }
     var isPaused by remember { mutableStateOf(false) }
+    var isPasswordVisible by remember { mutableStateOf(true) }
 
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val barcodeScanner = remember {
@@ -214,6 +391,7 @@ fun CameraScannerScreen() {
                         val rawValue = qr?.rawValue
                         if (!rawValue.isNullOrBlank()) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            scannedWifiData = parseWifiQr(qr, rawValue)
                             scannedTextResult = rawValue
                             isPaused = true
                         } else {
@@ -235,6 +413,7 @@ fun CameraScannerScreen() {
             if (event == Lifecycle.Event.ON_RESUME && scannedTextResult == null) {
                 isPaused = false
                 detectedQr = null
+                scannedWifiData = null
                 camera?.cameraControl?.setZoomRatio(1.0f)
             }
         }
@@ -322,6 +501,7 @@ fun CameraScannerScreen() {
                                     if (!isPaused) {
                                         isPaused = true
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        scannedWifiData = parseWifiQr(qr, rawValue)
                                         scannedTextResult = rawValue
                                     }
                                 } else {
@@ -425,6 +605,7 @@ fun CameraScannerScreen() {
                             )
                     )
                     val capsuleText = when {
+                        scannedWifiData != null -> "Wi-Fi: ${scannedWifiData?.ssid}"
                         scannedTextResult != null -> {
                             val cleanText = scannedTextResult.orEmpty()
                             val domain = try {
@@ -452,8 +633,223 @@ fun CameraScannerScreen() {
             }
         }
 
-        // Okunan QR Kartı (Kart tarzı Apple tasarımı)
-        if (scannedTextResult != null) {
+        // Okunan QR Kartı (Wi-Fi veya Standart Kart)
+        if (scannedWifiData != null) {
+            val wifi = scannedWifiData!!
+            Card(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+                shape = RoundedCornerShape(24.dp),
+                border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.15f)),
+                colors = CardDefaults.cardColors(containerColor = AppleGlassDark)
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Wifi,
+                            contentDescription = null,
+                            tint = AppleYellow,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = "Wi-Fi Ağı Algılandı",
+                            color = AppleYellow,
+                            style = MaterialTheme.typography.titleMedium.copy(letterSpacing = (-0.1).sp),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Wi-Fi Bilgi Kutusu
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                color = Color.White.copy(alpha = 0.07f),
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .padding(14.dp)
+                    ) {
+                        // Ağ Adı (SSID)
+                        Text(
+                            text = "AĞ ADI (SSID)",
+                            color = AppleYellow.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = wifi.ssid,
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleLarge.copy(fontSize = 19.sp),
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Şifre
+                        Text(
+                            text = "ŞİFRE",
+                            color = AppleYellow.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (wifi.password.isEmpty()) {
+                                    "Açık Ağ (Şifresiz)"
+                                } else if (isPasswordVisible) {
+                                    wifi.password
+                                } else {
+                                    "••••••••"
+                                },
+                                color = if (wifi.password.isEmpty()) Color.White.copy(alpha = 0.6f) else Color.White,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium
+                            )
+
+                            if (wifi.password.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { isPasswordVisible = !isPasswordVisible },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPasswordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = "Şifreyi Göster/Gizle",
+                                        tint = Color.White.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Güvenlik Türü
+                        Text(
+                            text = "Güvenlik: ${wifi.encryptionLabel}",
+                            color = Color.White.copy(alpha = 0.5f),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Ana Buton: Ağa Bağlan
+                    Button(
+                        onClick = {
+                            connectToWifi(context, wifi)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = AppleYellow)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Wifi,
+                                contentDescription = null,
+                                tint = Color.Black,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Ağa Bağlan",
+                                color = Color.Black,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Alt Butonlar: Şifreyi Kopyala & Tekrar
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val textToCopy = if (wifi.password.isNotEmpty()) wifi.password else wifi.ssid
+                                clipboardManager.setText(AnnotatedString(textToCopy))
+                                val msg = if (wifi.password.isNotEmpty()) "Şifre panoya kopyalandı" else "Ağ adı panoya kopyalandı"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color.White.copy(alpha = 0.15f)
+                            )
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (wifi.password.isNotEmpty()) "Şifreyi Kopyala" else "Kopyala",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                scannedTextResult = null
+                                scannedWifiData = null
+                                detectedQr = null
+                                isPaused = false
+                                camera?.cameraControl?.setZoomRatio(1.0f)
+                            },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.3f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Tekrar",
+                                    color = Color.White,
+                                    fontSize = 13.sp,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (scannedTextResult != null) {
             val resultText = scannedTextResult ?: ""
             val isUrl = resultText.startsWith("http://", ignoreCase = true) ||
                     resultText.startsWith("https://", ignoreCase = true) ||
@@ -567,6 +963,7 @@ fun CameraScannerScreen() {
                         OutlinedButton(
                             onClick = {
                                 scannedTextResult = null
+                                scannedWifiData = null
                                 detectedQr = null
                                 isPaused = false
                                 camera?.cameraControl?.setZoomRatio(1.0f)
